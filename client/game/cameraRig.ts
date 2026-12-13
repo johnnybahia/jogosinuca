@@ -28,6 +28,8 @@ export class CameraRig {
   topZoom = 1;
   /** vista da mesa: câmera alta e fixa, mesa toda na tela, a mira continua funcionando */
   overview = false;
+  /** elevação do taco visível (rad; 0 = sem taco): a câmera fica sempre acima dele, senão o cabo passa por ela */
+  cueElev = 0;
   /** 0..1: baixa a câmera da base até a linha do taco (altura da bola); o jogador ajusta à mão */
   lowK = 0;
   private lowCur = 0;
@@ -218,6 +220,7 @@ export class CameraRig {
       const tn = Math.max(0.03, Math.min(lim(sc.x, ux, HL), lim(sc.z, uz, HW)));
       // a madeira da tabela só atrapalha quando a bola está colada nela: sobe o suficiente para o olhar passar por cima
       pitchEff = Math.min(1.2, Math.max(sc.pitch, Math.atan(0.1 / tn) * (1 - this.lowCur)));
+      if (this.cueElev > 0) pitchEff = Math.max(pitchEff, Math.min(1.45, this.cueElev + 0.12));
     }
     sc.pEff = damp(sc.pEff, pitchEff, 8, dt);
     const cp = Math.cos(sc.pEff);

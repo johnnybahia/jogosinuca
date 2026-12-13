@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { aimTrace, bankTrace, cutAngle, pocketAim, previewCuePath } from '../../shared/aim';
-import { BALL_R, HL, HW, POCKETS } from '../../shared/table';
+import { BALL_R, CUSHION_D, HL, HW, POCKETS } from '../../shared/table';
 import { Sim, powerToSpeed, strike, type BallPos, type ShotParams, type SimEvent } from '../../shared/physics';
 import { Assets } from './assets';
 import { sndBall, sndCue, sndCushion, sndPocket } from './audio';
@@ -26,6 +26,14 @@ export interface PlaybackHandlers {
   onContact?: () => void;
   onDone?: (sim: Sim) => void;
 }
+
+/** Topo da madeira da tabela acima do feltro (table.glb). */
+const RAIL_TOP = 0.04;
+/** Raio do taco na ponta e quanto ele engrossa por metro (cue.glb). */
+const CUE_TIP_R = 0.0063;
+const CUE_TAPER = 0.0095;
+/** Por causa da tabela o taco sobe no máximo isto (bola colada nela: ~25°). */
+const RAIL_ELEV_MAX = 0.5;
 
 /** Cena inteira: mesa, bolas, taco, luzes, câmera e reprodução das tacadas. */
 export class PoolView {
@@ -233,6 +241,7 @@ export class PoolView {
     }
     this.aim = aim;
     this.aimOn = showGuide;
+    if (!this.cueOn) this.cueSnap = true;
     this.cueOn = true;
     this.refreshAim();
   }
@@ -257,9 +266,13 @@ export class PoolView {
   }
 
   private cueEl = CUE_ELEVATION;
+  /** elevação desejada; `cueEl` chega nela com o tempo (no loop de quadros) */
+  private cueElT = CUE_ELEVATION;
+  /** o taco acabou de aparecer: começa já na elevação certa, sem herdar a da jogada anterior */
+  private cueSnap = true;
   private slide: { fx: number; fy: number; tx: number; ty: number; t: number } | null = null;
 
-  /** Elevação do taco: sobe o suficiente para a parte de trás passar por cima de bolas atrás da branca e das tabelas. */
+  /** Elevação do taco: sobe o suficiente para passar por cima de bolas atrás da branca e da madeira da tabela. */
   private cueElev(pos: BallPos[], cx: number, cy: number, ang: number, b: number): number {
     const dx = Math.cos(ang);
     const dy = Math.sin(ang);
@@ -273,13 +286,23 @@ export class PoolView {
       if (Math.abs(rx * dy - ry * dx) > BALL_R + 0.016) continue;
       need = Math.max(need, Math.atan((BALL_R * (1 - b) + 0.012) / Math.max(0.03, along - BALL_R * 0.5)));
     }
-    // tabela atrás da branca: o taco precisa passar por cima da madeira
+    // tabela atrás da branca: a parte de baixo do taco passa por cima da madeira (o nariz da tabela, mais baixo, pode encostar no pano)
     const lim = (c: number, u: number, half: number): number => (Math.abs(u) < 1e-4 ? Infinity : (u < 0 ? half - c : half + c) / Math.abs(u));
-    const tn = Math.max(0.03, Math.min(lim(cx, dx, HL), lim(cy, dy, HW)));
-    need = Math.max(need, Math.atan(0.034 / tn));
-    const target = Math.min(0.75, Math.max(CUE_ELEVATION, need));
-    this.cueEl += (target - this.cueEl) * 0.4;
-    return this.cueEl;
+    const tn = Math.max(BALL_R, Math.min(lim(cx, dx, HL), lim(cy, dy, HW)));
+    const tipBack = Math.sqrt(Math.max(0, 1 - this.aim.a * this.aim.a - b * b)) * BALL_R;
+    const s = Math.max(0.01, tn + CUSHION_D - tipBack);
+    const h = RAIL_TOP - BALL_R * (1 + b);
+    const r = CUE_TIP_R + CUE_TAPER * s;
+    const e0 = Math.atan((h + r) / s);
+    const rail = Math.min(RAIL_ELEV_MAX, Math.atan((h + r / Math.cos(e0)) / s));
+    return Math.min(0.75, Math.max(CUE_ELEVATION, need, rail));
+  }
+
+  private placeAimCue(): void {
+    const c = this.pos.find((p) => p.id === 0);
+    if (!c || !c.on) return;
+    const { angle, a, b, pull } = this.aim;
+    this.cue.place(c.x, c.y, angle, a, b, pull, this.cueEl);
   }
 
   private refreshAim(): void {
@@ -295,7 +318,12 @@ export class PoolView {
     this.cam.tx = cue.x;
     this.cam.ty = cue.y;
     if (this.cueOn) {
-      this.cue.place(cue.x, cue.y, angle, a, b, pull, this.cueElev(this.pos, cue.x, cue.y, angle, b));
+      this.cueElT = this.cueElev(this.pos, cue.x, cue.y, angle, b);
+      if (this.cueSnap) {
+        this.cueEl = this.cueElT;
+        this.cueSnap = false;
+      }
+      this.cue.place(cue.x, cue.y, angle, a, b, pull, this.cueEl);
       this.cue.setVisible(true);
     }
     this.cue.setFade(this.cueOn);
@@ -508,6 +536,12 @@ export class PoolView {
         }
       }
     }
+    // elevação do taco: suave e dependente do tempo, não da quantidade de ajustes de mira
+    if (this.cueElT !== this.cueEl) {
+      this.cueEl += (this.cueElT - this.cueEl) * (1 - Math.exp(-12 * dt));
+      if (Math.abs(this.cueElT - this.cueEl) < 1e-4) this.cueEl = this.cueElT;
+      if (this.cueOn && !this.sim && !this.slide && this.strikeT === -1) this.placeAimCue();
+    }
     // animação do taco
     if (this.slide) {
       const sl = this.slide;
@@ -532,7 +566,7 @@ export class PoolView {
       const cue = this.strikeStart.find((p) => p.id === 0)!;
       const ang = Math.atan2(this.strikeShot.dy, this.strikeShot.dx);
       const pull = this.strikeFromPull * (1 - e);
-      this.cue.place(cue.x, cue.y, ang, this.aim.a, this.aim.b, pull, this.cueElev(this.strikeStart, cue.x, cue.y, ang, this.aim.b));
+      this.cue.place(cue.x, cue.y, ang, this.aim.a, this.aim.b, pull, this.cueEl);
       if (k >= 1) {
         this.strikeT = -1;
         this.startSim();
@@ -572,6 +606,7 @@ export class PoolView {
     for (const sp of this.table.spots) sp.intensity = 2.6 * (1 + 0.8 * k);
     this.post.setBright(k);
     this.aimView.setScale(Math.min(3, Math.max(1.1, (this.cam.mode === 'top' ? 2 : this.cam.curDist) / 0.95)));
+    this.cam.cueElev = this.cue.group.visible ? Math.max(this.cueEl, this.cueElT) : 0;
     this.cam.update(dt, this.sim && this.followCue ? this.followTarget() : undefined);
     this.onFrame?.(dt);
     if (this.post.enabled) this.post.render(dt, this.time);
